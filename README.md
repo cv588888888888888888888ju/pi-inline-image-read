@@ -1,8 +1,9 @@
 # pi-inline-image-read
 
-> Auto-inline images read via the `read` tool as base64 `ImageContent` for
-> vision-capable pi models. Zero delegation cost — the image is delivered
-> natively to the active model alongside the next prompt.
+> Auto-inline binary assets (images, audio) via a custom `read_asset` tool.
+> Images attach directly to vision-capable models; audio is transcribed to text
+> via a configured external model. Drop-in upgrade over the built-in `read`
+> tool for binary files.
 
 Part of the [pi coding agent](https://github.com/badlogic/pi-mono) extension
 ecosystem.
@@ -12,30 +13,28 @@ ecosystem.
 `pi`'s built-in `read` tool reads text files. When the active model is
 multimodal (e.g. `minimax-cn/MiniMax-M3`, `anthropic/claude-3.5-sonnet`,
 `openai/gpt-4o`), the image can be passed to the model as an `ImageContent`
-block. Without this extension, **the `read` tool returns a text "image read"
-string and the model never sees the image** — even when the model is
-multimodal. This forces the user to manually attach images via drag-and-drop
-or arguments.
+block. **Without this extension, the model never sees the image when the agent
+uses `read`.** Forcing the user to manually drag-drop attachments is friction.
 
-This extension hooks `tool_call` + `tool_result` + `context` to:
+This extension:
 
-1. Detect when the `read` tool is invoked on an image path.
-2. Read the file from disk by absolute path.
-3. Replace the tool result's `content` with `[text: confirmation, image:
-   base64]`.
-4. Re-attach the image at context-build time as a defense against serializers
-   that strip image content from tool results.
-
-No extra tool calls. No external vision API. No token overhead beyond the image
-itself.
+1. Registers a new `read_asset` tool that LLM is guided to use for binary files.
+2. **For images**: inlines the image directly into the next LLM request
+   (zero roundtrips, no extra tokens).
+3. **For audio**: POSTs the audio to a configured external model (currently
+   `minimax-cn/MiniMax-M3` works because M3 is multimodal) and injects the
+   text description into the agent's tool result. Works with any active model.
+4. **Defensive**: if the LLM uses the built-in `read` tool on a binary file,
+   the call is blocked with a clear "use read_asset instead" message.
 
 ## Comparison
 
 | Approach | Tokens | Roundtrips | Native vision? |
 |---|---|---|---|
-| Plain `read` for image | 0 (only text "image read") | — | ❌ model can't see it |
+| Plain `read` for image | 0 (text "image read" string) | — | ❌ model can't see it |
 | `describe_image` via vision model | input + output tokens | 1 extra | ✅ via text |
-| **This extension** | image tokens only | 0 extra | ✅ native |
+| **This extension (image inline)** | image tokens only | 0 extra | ✅ native |
+| **This extension (audio transcribe)** | image-side input + output tokens | 1 extra | ❌ (text only) |
 
 ## Install
 
@@ -44,10 +43,10 @@ itself.
 pi install /path/to/pi-inline-image-read
 
 # From git
-pi install git:github.com/chenty/pi-inline-image-read@v0.1.0
+pi install git:github.com/chenty/pi-inline-image-read@v0.3.0
 
 # From npm (after publish)
-pi install npm:pi-inline-image-read@0.1.0
+pi install npm:pi-inline-image-read@0.3.0
 ```
 
 Or try without installing:
@@ -64,45 +63,102 @@ Add to `~/.pi/agent/settings.json` (global) or `<project>/.pi/settings.json`
 ```json
 {
   "inlineImageRead": {
-    "enabled": true,
-    "maxBytes": 5242880,
-    "extensions": [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+    "schemaVersion": 3,
+    "images": {
+      "enabled": true,
+      "pipeline": "inline",
+      "maxBytes": 5242880,
+      "mimeTypes": ["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]
+    },
+    "audio": {
+      "enabled": true,
+      "pipeline": "transcribe",
+      "maxBytes": 20971520,
+      "mimeTypes": ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/flac"],
+      "transcribe": {
+        "provider": "minimax-cn",
+        "model": "MiniMax-M3",
+        "prompt": "Listen to the audio and describe in detail. Mention speech content if any, plus audio characteristics (length, tone, language, speakers). If silent, say so. Reply in plain text only — no markdown, no preamble.",
+        "maxOutputTokens": 1024,
+        "timeoutMs": 120000
+      }
+    }
   }
 }
 ```
 
+### Per-mode fields
+
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `enabled` | boolean | `true` | Master switch. Set to `false` to fully disable the extension at runtime without uninstalling. |
-| `maxBytes` | number | `5242880` (5 MB) | Images larger than this are blocked at `tool_call`. Lower this if your model has a smaller image-input cap. |
-| `extensions` | string[] | `[".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]` | Whitelist of file extensions to inline. Add `.tiff`/`.avif` if your model supports them. |
+| `enabled` | boolean | `true` (images) / `true` (audio) | Master switch for this mode. |
+| `pipeline` | `"inline"` \| `"transcribe"` | `inline` (images) / `transcribe` (audio) | How to route this mode. |
+| `maxBytes` | number | 5 MB (images) / 20 MB (audio) | Block at `tool_call` if asset exceeds this. |
+| `mimeTypes` | string[] | image/png, image/jpeg, image/gif, image/webp, image/bmp / audio/wav, audio/mpeg, audio/mp4, audio/ogg, audio/flac | Whitelist of MIME types to handle. |
 
-The config is re-read on every `tool_call`, so you can toggle `enabled` without
-`/reload`.
+### Transcribe-specific fields
+
+| Field | Type | Default | Notes |
+|---|---|---|---|
+| `transcribe.provider` | `"minimax-cn"` \| `"custom"` | `minimax-cn` | Which back-end to call. |
+| `transcribe.model` | string | `MiniMax-M3` | Model id passed to the transcribe endpoint. |
+| `transcribe.prompt` | string | (different per mode) | Instruction prompt sent alongside the asset. |
+| `transcribe.maxOutputTokens` | number | 1024 | Cap on the transcribe response. |
+| `transcribe.timeoutMs` | number | 60000 (images) / 120000 (audio) | HTTP timeout. |
+| `transcribe.apiKeyEnv` | string | `MINIMAX_CN_API_KEY` | Env var holding the API key. |
+| `transcribe.endpoint` | string | (auto) | Override URL for custom provider. |
+| `transcribe.apiVersion` | string | `2023-06-01` | Anthropic API version header. |
+
+The config is re-read on every tool call, so toggling `enabled` / `pipeline`
+does not require `/reload`.
+
+## Tool registration
+
+The extension registers a `read_asset` tool with one parameter:
+
+```typescript
+{ path: string }
+```
+
+Internally, it routes by extension:
+
+| Extension | Mode | Pipeline | Result |
+|---|---|---|---|
+| `.png`/`.jpg`/`.jpeg`/`.gif`/`.webp`/`.bmp` | `images` | `inline` | Tool result = `[text confirmation, image base64]` |
+| `.wav`/`.mp3`/`.m4a`/`.ogg`/`.flac` | `audio` | `transcribe` | Tool result = `[text: "transcribed via X — description follows", text: description]` |
+| `audio` with `pipeline=inline` | `audio` | `inline` | Tool result = error "audio inline is not supported in schemaVersion 3" |
+| `(text file)` | (none) | — | Tool returns error "use the regular `read` tool" |
+
+The extension also injects a system prompt telling the LLM to use `read_asset`
+for binary files and `read` for text. If the LLM still tries to use the built-in
+`read` on a binary path, the call is blocked with a clear "use read_asset"
+message.
 
 ## Verified with
 
-- minimax-cn / MiniMax-M3 (Anthropic Messages API, multimodal)
+- minimax-cn / MiniMax-M3 (Anthropic Messages API, multimodal for images)
 - pi 0.84.1
 
 Other multimodal models (Anthropic Claude 3.5+, OpenAI GPT-4o, Google Gemini
-1.5+) should work the same way since they accept the same `ImageContent` shape
-via `pi-ai`'s adapter layer.
+1.5+) should work the same way. Audio transcription relies on the transcribe
+endpoint accepting the asset — for minimax M3, image blocks are accepted
+(intermediate transcribe-via-image trick); true audio-input models would speak
+to the actual audio modality.
 
 ## Limitations
 
-- **Only `read` tool is intercepted.** If the agent uses `bash` + `cat` to read
-  a PNG, the binary is dumped as text and the model sees garbage. (This is a
-  general limitation — `cat` is not a vision path.)
-- **No image dedup.** Reading the same image twice in a session inlines it twice
-  in the message history. `/compact` will compress old image blocks but not
-  dedup them.
-- **Pasting images via drag-and-drop** does not flow through `read`; the
-  extension does not touch those. Pair with a dedicated paste-extension if you
-  need that.
-- **No streaming for huge images.** A 5 MB image is ~5 MB of base64 in the
-  in-memory event payload. If you routinely hit 5 MB images, consider an
-  external vision API workflow instead.
+- **Audio transcribe is an image trick.** The current transcribe implementation
+  sends the audio as an `image` block to a model that accepts images but not
+  audio. Vision models can ignore audio content. To support real audio input
+  (gpt-4o-audio, Gemini Audio), the wire serializer needs to emit audio on the
+  provider — not yet implemented in `pi-ai` 0.84.1.
+- **No image dedup.** Reading the same image twice inlines it twice in the
+  message history. `/compact` will compress old image blocks but not dedup.
+- **`read_asset` is a new tool.** It does not appear in the LLM's knowledge of
+  built-in tools. The system prompt injection covers most cases, but if the LLM
+  ignores it, you'll need to explicitly say "use read_asset" in your prompt.
+- **No streaming for huge assets.** A 5 MB image is ~5 MB base64 in memory.
+  If you routinely hit the cap, raise it or use `transcribe` instead.
 
 ## License
 
