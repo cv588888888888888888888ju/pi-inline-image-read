@@ -160,6 +160,53 @@ to the actual audio modality.
 - **No streaming for huge assets.** A 5 MB image is ~5 MB base64 in memory.
   If you routinely hit the cap, raise it or use `transcribe` instead.
 
+## Security model
+
+The extension's threat model is intentionally narrow. It only addresses what
+the plugin itself can do wrong; the user is responsible for everything else.
+
+**Plugin controls (designed in):**
+
+- **Output sanitization.** Tool result text is a fixed string
+  (`[inline-image-read] image X inlined` / `[inline-image-read] transcribed via Y`).
+  File contents enter the agent context only as raw image/audio blocks via the
+  model serializer, never as plaintext. There is no path where user-controlled
+  file bytes are echoed back as text.
+- **Pre-execution size cap.** `maxBytes` is checked in the `tool_call` hook
+  *before* the read tool runs, so an oversized file never enters the
+  in-memory event payload.
+- **Type-segregated pipelines.** `pipeline: "inline"` for audio refuses with a
+  clear error rather than sending a wire format the upstream provider will
+  reject (HTTP 400). Misconfigurations surface as readable errors, not silent
+  failures.
+- **No eval, no shell, no network from the plugin itself.** The plugin only
+  reads files via `node:fs` and POSTs to one configured endpoint via `fetch`.
+  No `child_process`, no `require('http')`, no dynamic code.
+
+**Out of scope (user's responsibility):**
+
+- **Path safety.** The plugin follows symlinks and reads any path the user
+  passes to `read_asset`, including `..\..\..\..\Windows\...`,
+  `~/.secrets/...`, `\\?\GLOBALROOT\...`, `/proc/...`, etc. Don't pass paths
+  you don't want read. If you need a sandbox, run pi in one.
+- **Trusting the active model.** Whatever the model does with the image
+  (vision description, malicious interpretation, etc.) is the model's
+  problem, not the plugin's. The plugin only delivers the bytes; it does not
+  evaluate the response.
+- **Trusting the transcribe endpoint.** The `transcribe.endpoint` /
+  `transcribe.apiKeyEnv` settings let you point the audio pipeline at any
+  URL. Whatever that endpoint does with your audio is between you and them.
+  Defaults to `minimax-cn/MiniMax-M3`, which is the same provider pi uses
+  for the main model — same trust boundary, same key.
+- **Memory pressure from many large reads.** A batch of 10×5MB images fills
+  50MB of session memory. The plugin caps *each* file at `maxBytes` but
+  does not cap total session memory; tune your thresholds if you work with
+  large libraries.
+- **Trusting your `settings.json`.** The user owns the file. Anyone who can
+  write to `~/.pi/agent/settings.json` can change `transcribe.prompt` to
+  anything — including instructions that get sent to the transcribe model.
+  That's the same threat model as any settings file.
+
 ## License
 
 MIT
