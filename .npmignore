@@ -1,0 +1,35 @@
+# Source control
+node_modules/
+.pi/
+.git/
+*.log
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Tests / build artifacts
+test/
+tests/
+dist/
+build/
+coverage/
+
+# Internal scripts / dev helpers
+scripts/
+tools/
+bin/
+
+# Lockfiles other than root package.json
+**/package-lock.json
+**/pnpm-lock.yaml
+**/yarn.lock
+
+# Anything starting with dot, except .gitignore / .npmignore itself
+.*
+!/.gitignore
+!/.npmignore

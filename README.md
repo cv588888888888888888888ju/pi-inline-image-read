@@ -43,7 +43,7 @@ This extension:
 pi install /path/to/pi-inline-image-read
 
 # From git
-pi install git:github.com/chenty/pi-inline-image-read@v0.3.0
+pi install git:github.com/cv588888888888888888888ju/pi-inline-image-read@v0.3.0
 
 # From npm (after publish)
 pi install npm:pi-inline-image-read@0.3.0

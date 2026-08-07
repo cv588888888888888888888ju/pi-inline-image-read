@@ -16,7 +16,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/chenty/pi-inline-image-read.git"
+    "url": "git+https://github.com/cv588888888888888888888ju/pi-inline-image-read.git"
   },
   "author": "chenty",
   "engines": {
