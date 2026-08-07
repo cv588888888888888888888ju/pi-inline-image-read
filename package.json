@@ -1,0 +1,29 @@
+{
+  "name": "pi-inline-image-read",
+  "version": "0.1.0",
+  "description": "Auto-inline images read via the `read` tool as base64 ImageContent for vision-capable pi models. Zero delegation cost — the image is delivered natively to the active model alongside the next prompt.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "vision",
+    "multimodal",
+    "image",
+    "image-read"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/chenty/pi-inline-image-read.git"
+  },
+  "author": "chenty",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": ["./extensions"]
+  }
+}
