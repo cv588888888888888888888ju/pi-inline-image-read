@@ -1,7 +1,7 @@
 {
   "name": "pi-inline-image-read",
-  "version": "0.1.0",
-  "description": "Auto-inline images read via the `read` tool as base64 ImageContent for vision-capable pi models. Zero delegation cost — the image is delivered natively to the active model alongside the next prompt.",
+  "version": "0.3.0",
+  "description": "Auto-inline binary assets (images, audio) via a custom `read_asset` tool. Images attached directly to vision-capable models; audio transcribed to text via a configured external model. Drop-in upgrade over the built-in `read` tool for binary files.",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -9,7 +9,9 @@
     "pi-extension",
     "vision",
     "multimodal",
+    "audio",
     "image",
+    "transcribe",
     "image-read"
   ],
   "repository": {
@@ -21,7 +23,8 @@
     "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
   },
   "pi": {
     "extensions": ["./extensions"]

@@ -1,8 +1,10 @@
 /**
- * inline-image-read.ts (v2)
+ * inline-image-read.ts (v3)
  *
- * Auto-inline binary assets read via the `read` tool as multimodal content
- * for vision- and audio-capable pi models.
+ * Auto-inlines binary assets read via `read_asset` (or `read` if the path
+ * looks like an image/audio/video) as multimodal content for vision- and
+ * audio-capable pi models. Adds a `read_asset` custom tool so the LLM has
+ * a binary-aware read path; the built-in `read` tool stays text-only.
  *
  * Two modes per asset type (images/audio/video):
  *   - "inline":     attach the base64 asset directly to the next LLM request.
@@ -19,7 +21,7 @@
  *
  *   {
  *     "inlineImageRead": {
- *       "schemaVersion": 2,
+ *       "schemaVersion": 3,
  *       "images": {
  *         "pipeline": "inline",
  *         "maxBytes": 5242880,
@@ -32,22 +34,17 @@
  *         "transcribe": {
  *           "provider": "minimax-cn",
  *           "model": "MiniMax-M3",
- *           "prompt": "Describe the audio in detail. If silent, say so. Reply in plain text only — no markdown, no preamble.",
+ *           "prompt": "Describe the audio in detail. ...",
  *           "maxOutputTokens": 1024
  *         }
  *       }
  *     }
  *   }
- *
- * The transcribe pipeline currently targets the minimax-cn Anthropic-compatible
- * endpoint (`https://api.minimaxi.com/anthropic`). It uses the same
- * `MINIMAX_CN_API_KEY` env var that the main pi session uses. To wire a
- * different provider, set `transcribe.endpoint` + `transcribe.apiKeyEnv` in
- * settings.json.
  */
 
 import { readFileSync, statSync } from "node:fs";
 import { extname, resolve } from "node:path";
+import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 type Mode = "images" | "audio" | "video";
@@ -60,36 +57,28 @@ type InlineModeConfig = {
 };
 
 type TranscribeConfig = {
-  /** Provider identifier — currently only "minimax-cn" is wired. */
   provider?: "minimax-cn" | "custom";
-  /** For minimax-cn: model id (e.g. "MiniMax-M3"). For custom: ignored. */
   model?: string;
-  /** Override base URL (custom provider only). */
   endpoint?: string;
-  /** Env var name holding the API key (custom provider only). */
   apiKeyEnv?: string;
-  /** Anthropic API version header value (custom provider only). */
   apiVersion?: string;
-  /** Instruction prompt sent to the model alongside the asset. */
   prompt?: string;
   maxOutputTokens?: number;
-  /** HTTP timeout in ms. Default 60000. */
   timeoutMs?: number;
 };
 
 type InlineImageReadConfig = {
-  schemaVersion?: 2;
+  schemaVersion?: 3;
   images?: InlineModeConfig & { transcribe?: TranscribeConfig };
   audio?: InlineModeConfig & { transcribe?: TranscribeConfig };
   video?: InlineModeConfig & { transcribe?: TranscribeConfig };
-  // Legacy v1 fields (back-compat): top-level `enabled`, `maxBytes`, `extensions`,
-  // `audio.enabled`, etc. are mapped onto the new shape below.
+  // Legacy v1 fields.
   enabled?: boolean;
   maxBytes?: number;
   extensions?: string[];
 };
 
-const SCHEMA_VERSION = 2 as const;
+const SCHEMA_VERSION = 3 as const;
 
 const DEFAULT_IMAGES: Required<InlineModeConfig> = {
   enabled: true,
@@ -110,7 +99,7 @@ const DEFAULT_IMAGES_TRANSCRIBE: Required<TranscribeConfig> = {
 
 const DEFAULT_AUDIO: Required<InlineModeConfig> = {
   enabled: true,
-  pipeline: "transcribe", // audio → transcribe by default since most providers don't accept audio
+  pipeline: "transcribe",
   maxBytes: 20 * 1024 * 1024,
   mimeTypes: ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/flac"],
 };
@@ -135,7 +124,7 @@ const EXT_TO_MIME: Record<string, string> = {
   ".wav": "audio/wav",
   ".mp3": "audio/mpeg",
   ".m4a": "audio/mp4",
-  ".mp4": "video/mp4", // video file extension, .mp4 can also be audio-only
+  ".mp4": "video/mp4",
   ".ogg": "audio/ogg",
   ".flac": "audio/flac",
   ".weba": "audio/webm",
@@ -148,6 +137,7 @@ const MODE_BY_MIME_PREFIX: Record<string, Mode> = {
 };
 
 type ReadToolInput = { path: string; offset?: number; limit?: number };
+type ReadAssetInput = { path: string };
 
 type ResolvedModeConfig = {
   enabled: boolean;
@@ -158,10 +148,9 @@ type ResolvedModeConfig = {
 };
 
 type ResolvedConfig = {
-  schemaVersion: 2;
+  schemaVersion: 3;
   images: ResolvedModeConfig;
   audio: ResolvedModeConfig;
-  // Future: video.
 };
 
 function resolveMode(
@@ -240,16 +229,13 @@ function classifyPath(path: string, cfg: ResolvedConfig): {
   const prefix = mime.split("/")[0] + "/";
   const mode = MODE_BY_MIME_PREFIX[prefix] ?? null;
   if (!mode) return { mode: null, mime };
+  if (mode === "video") return { mode: null, mime }; // not wired yet
   const mode_cfg = (cfg as any)[mode] as ResolvedModeConfig | undefined;
   if (!mode_cfg || !mode_cfg.enabled) return { mode: null, mime };
   if (!mode_cfg.mimeTypes.includes(mime)) return { mode: null, mime };
   return { mode, mime };
 }
 
-/**
- * Call the transcribe endpoint. Returns the model's text reply.
- * Currently supports minimax-cn (and any Anthropic-Messages-compatible endpoint).
- */
 async function transcribe(
   buf: Buffer,
   mime: string,
@@ -286,7 +272,6 @@ async function transcribe(
         role: "user",
         content: [
           { type: "text", text: t.prompt },
-          // Anthropic-style image block. The transcribe model must accept images.
           { type: "image", source: { type: "base64", media_type: mime, data: base64 } },
         ],
       },
@@ -322,11 +307,180 @@ async function transcribe(
   }
 }
 
+async function processAsset(
+  mode: Mode,
+  mime: string,
+  buf: Buffer,
+  inputPath: string,
+  cfg: ResolvedConfig,
+  signal: AbortSignal | undefined,
+): Promise<{
+  content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string } | { type: "audio"; data: string; mimeType: string }>;
+  isError?: boolean;
+}> {
+  const mode_cfg = (cfg as any)[mode] as ResolvedModeConfig;
+  const sizeMb = (buf.length / 1024 / 1024).toFixed(2);
+
+  if (buf.length > mode_cfg.maxBytes) {
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `[inline-image-read] ${inputPath} is ${sizeMb} MB ` +
+            `exceeds maxBytes (${(mode_cfg.maxBytes / 1024 / 1024).toFixed(0)} MB). ` +
+            `${mode} NOT processed; model only sees this note.`,
+        },
+      ],
+    };
+  }
+
+  if (mode_cfg.pipeline === "inline") {
+    if (mode === "audio") {
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `[inline-image-read] audio ${inputPath} (${sizeMb} MB) — pipeline=inline ` +
+              `is not supported for audio in schemaVersion 3. Switch to ` +
+              `pipeline=transcribe, or use a model whose wire serializer emits audio.`,
+          },
+        ],
+      };
+    }
+    return {
+      content: [
+        {
+          type: "text",
+          text:
+            `[inline-image-read] image ${inputPath} (${sizeMb} MB, ${mime}) ` +
+            `inlined directly for vision-capable model.`,
+        },
+        { type: "image", data: buf.toString("base64"), mimeType: mime },
+      ],
+    };
+  }
+
+  if (mode_cfg.pipeline === "transcribe") {
+    try {
+      const description = await transcribe(buf, mime, mode, mode_cfg, signal);
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `[inline-image-read] ${mode} ${inputPath} (${sizeMb} MB, ${mime}) ` +
+              `transcribed via ${mode_cfg.transcribe.provider}/${mode_cfg.transcribe.model}. ` +
+              `Description follows — model sees only this text, not the binary.\n\n` +
+              description,
+          },
+        ],
+      };
+    } catch (err) {
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              `[inline-image-read] transcribe FAILED for ${inputPath} ` +
+              `(${mode_cfg.transcribe.provider}/${mode_cfg.transcribe.model}): ` +
+              `${(err as Error).message}`,
+          },
+        ],
+        isError: true,
+      };
+    }
+  }
+
+  return {
+    content: [
+      {
+        type: "text",
+        text:
+          `[inline-image-read] ${mode} ${inputPath} detected but pipeline=${mode_cfg.pipeline} ` +
+          `is not recognized in schemaVersion 3.`,
+      },
+    ],
+  };
+}
+
 export default function (pi: ExtensionAPI) {
-  // tool_call: early-fail for oversized assets.
+  // Register `read_asset` — the primary entry point for binary files.
+  pi.registerTool({
+    name: "read_asset",
+    label: "Read asset",
+    description:
+      "Read an image, audio, or other binary asset. Routes based on extension: " +
+      "images are inlined directly for vision-capable models; audio is transcribed " +
+      "via a configured external model. Use this for any binary file path; use `read` for text.",
+    parameters: Type.Object({
+      path: Type.String({ description: "Absolute path to the binary asset." }),
+    }),
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const input = params as ReadAssetInput;
+      if (!input?.path) {
+        return {
+          content: [{ type: "text", text: "read_asset: path is required" }],
+          isError: true,
+        };
+      }
+      const cfg = readSettingsConfig();
+      const { mode, mime } = classifyPath(input.path, cfg);
+      if (!mode || !mime) {
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                `read_asset: ${input.path} is not a recognized image/audio extension. ` +
+                `Use the regular \`read\` tool for text files.`,
+            },
+          ],
+          isError: true,
+        };
+      }
+      let buf: Buffer;
+      try {
+        buf = readFileSync(resolve(input.path));
+      } catch (err) {
+        return {
+          content: [{ type: "text", text: `read_asset: failed to read ${input.path}: ${(err as Error).message}` }],
+          isError: true,
+        };
+      }
+      const result = await processAsset(mode, mime, buf, input.path, cfg, signal ?? ctx.signal);
+      return result;
+    },
+  });
+
+  // Hook `read` tool: if the LLM asks to read a binary file via the built-in
+  // read tool (which would fail), redirect by transforming the input. We
+  // can't make pi's read tool accept non-text, but we can short-circuit with
+  // a clear error explaining read_asset.
   pi.on("tool_call", async (event) => {
     if (event.toolName !== "read") return;
     const input = event.input as ReadToolInput;
+    if (!input?.path) return;
+
+    const cfg = readSettingsConfig();
+    const { mode, mime } = classifyPath(input.path, cfg);
+    if (!mode || !mime) return;
+
+    return {
+      block: true,
+      reason:
+        `[inline-image-read] ${input.path} is a ${mode} (${mime}). ` +
+        `The built-in \`read\` tool only handles text. Use the \`read_asset\` tool ` +
+        `instead — it routes ${mode} through the configured pipeline ` +
+        `(${cfg[mode].pipeline}).`,
+    };
+  });
+
+  // Hook `read_asset` tool_call: pre-validate size before doing the work.
+  pi.on("tool_call", async (event) => {
+    if (event.toolName !== "read_asset") return;
+    const input = event.input as ReadAssetInput;
     if (!input?.path) return;
 
     const cfg = readSettingsConfig();
@@ -341,139 +495,17 @@ export default function (pi: ExtensionAPI) {
         return {
           block: true,
           reason:
-            `${mode} ${input.path} is ${(size / 1024 / 1024).toFixed(2)} MB, ` +
+            `${input.path} is ${(size / 1024 / 1024).toFixed(2)} MB, ` +
             `exceeds inlineImageRead.${mode}.maxBytes (${(mode_cfg.maxBytes / 1024 / 1024).toFixed(0)} MB). ` +
             `Either raise the cap or have the model reason over file paths instead.`,
         };
       }
     } catch {
-      // statSync failure = file doesn't exist yet; let the actual read tool report it.
+      // File doesn't exist yet; let the actual read fail with a real error.
     }
   });
 
-  // tool_result: replace content with multimodal block OR transcribed text.
-  pi.on("tool_result", async (event, ctx) => {
-    if (event.toolName !== "read") return;
-    if (event.isError) return;
-    const input = event.input as ReadToolInput;
-    if (!input?.path) return;
-
-    const cfg = readSettingsConfig();
-    const { mode, mime } = classifyPath(input.path, cfg);
-    if (!mode || !mime) return;
-
-    const mode_cfg = (cfg as any)[mode] as ResolvedModeConfig;
-
-    let absPath: string;
-    let buf: Buffer;
-    try {
-      absPath = resolve(input.path);
-      buf = readFileSync(absPath);
-    } catch (err) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `[inline-image-read] failed to read ${input.path}: ${(err as Error).message}`,
-          },
-        ],
-        isError: true,
-      };
-    }
-
-    if (buf.length > mode_cfg.maxBytes) {
-      return {
-        content: [
-          {
-            type: "text",
-            text:
-              `[inline-image-read] ${input.path} is ${(buf.length / 1024 / 1024).toFixed(2)} MB ` +
-              `after read, exceeds maxBytes (${(mode_cfg.maxBytes / 1024 / 1024).toFixed(0)} MB). ` +
-              `${mode} NOT processed; model only sees this note.`,
-          },
-        ],
-      };
-    }
-
-    const sizeMb = (buf.length / 1024 / 1024).toFixed(2);
-    const base64 = buf.toString("base64");
-
-    // Pipeline: inline — attach as multimodal block.
-    if (mode_cfg.pipeline === "inline") {
-      // Audio "inline" is reserved in schemaVersion 2 — the wire serializer
-      // does not emit audio. Refuse rather than send a 400.
-      if (mode === "audio") {
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                `[inline-image-read] audio ${input.path} (${sizeMb} MB) — pipeline=inline ` +
-                `is not supported for audio in schemaVersion 2. Switch to ` +
-                `pipeline=transcribe, or use a model whose wire serializer emits audio.`,
-            },
-          ],
-        };
-      }
-      return {
-        content: [
-          {
-            type: "text",
-            text:
-              `[inline-image-read] image ${input.path} (${sizeMb} MB, ${mime}) ` +
-              `inlined directly for vision-capable model.`,
-          },
-          { type: "image", data: base64, mimeType: mime },
-        ],
-      };
-    }
-
-    // Pipeline: transcribe — call external model, get text, inject text only.
-    if (mode_cfg.pipeline === "transcribe") {
-      try {
-        const description = await transcribe(buf, mime, mode, mode_cfg, ctx.signal);
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                `[inline-image-read] ${mode} ${input.path} (${sizeMb} MB, ${mime}) ` +
-                `transcribed via ${mode_cfg.transcribe.provider}/${mode_cfg.transcribe.model}. ` +
-                `Description follows — model sees only this text, not the binary.\n\n` +
-                description,
-            },
-          ],
-        };
-      } catch (err) {
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                `[inline-image-read] transcribe FAILED for ${input.path} ` +
-                `(${mode_cfg.transcribe.provider}/${mode_cfg.transcribe.model}): ` +
-                `${(err as Error).message}`,
-            },
-          ],
-          isError: true,
-        };
-      }
-    }
-
-    // Unknown pipeline — pass through as text only.
-    return {
-      content: [
-        {
-          type: "text",
-          text:
-            `[inline-image-read] ${mode} ${input.path} detected but pipeline=${mode_cfg.pipeline} ` +
-            `is not recognized in schemaVersion 2.`,
-        },
-      ],
-    };
-  });
-
-  // Defensive: re-attach inline blocks at context-build time in case a
+  // Defensive: re-attach inline image blocks at context-build time in case a
   // serializer stripped them. For transcribe pipeline, no re-attach is needed
   // because the description is already text.
   pi.on("context", async (event) => {
@@ -482,7 +514,7 @@ export default function (pi: ExtensionAPI) {
     for (const msg of event.messages) {
       if (msg.role !== "toolResult") continue;
       const m = msg as any;
-      if (m.toolName !== "read") continue;
+      if (m.toolName !== "read_asset") continue;
       const path = m.input?.path;
       if (!path) continue;
 
@@ -505,12 +537,29 @@ export default function (pi: ExtensionAPI) {
               `[inline-image-read] re-attached ${mode} for ${path} ` +
               `(${mime}, ${(buf.length / 1024 / 1024).toFixed(2)} MB) at context-build time.`,
           },
-          { type: mode, data: buf.toString("base64"), mimeType: mode === "audio" ? undefined : mime },
+          { type: mode === "audio" ? "text" : "image", data: buf.toString("base64"), mimeType: mime },
         ];
       } catch {
         // File gone or unreadable — leave provider to see whatever message stays.
       }
     }
+  });
+
+  // System prompt injection: tell the LLM to use read_asset for binaries.
+  pi.on("before_agent_start", async (event) => {
+    const cfg = readSettingsConfig();
+    const lines: string[] = [
+      "Binary asset handling:",
+      "- Use `read_asset` (NOT `read`) for image/audio files. The built-in `read` tool is text-only and will reject binary files.",
+      "- `read_asset` routes images inline for vision-capable models; audio is transcribed to text via a separate model.",
+      "- `read_asset` extensions handled: " +
+        [...cfg.images.mimeTypes, ...cfg.audio.mimeTypes].join(", ") + ".",
+      `- Image pipeline: ${cfg.images.pipeline}, max ${(cfg.images.maxBytes / 1024 / 1024).toFixed(0)} MB.`,
+      `- Audio pipeline: ${cfg.audio.pipeline}, max ${(cfg.audio.maxBytes / 1024 / 1024).toFixed(0)} MB.`,
+    ];
+    return {
+      systemPrompt: event.systemPrompt + "\n\n" + lines.join("\n"),
+    };
   });
 
   // UX: status widget while session is active.
