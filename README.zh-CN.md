@@ -1,7 +1,7 @@
 # pi-inline-image-read（中文）
 
 [![npm 版本](https://img.shields.io/npm/v/pi-inline-image-read)](https://www.npmjs.com/package/pi-inline-image-read)
-[![许可证：MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![GitHub 星标](https://img.shields.io/github/stars/cv588888888888888888888ju/pi-inline-image-read)](https://github.com/cv588888888888888888888ju/pi-inline-image-read/stargazers)
 
 > 通过自定义 `read_asset` 工具自动 inline 二进制资源（图片、音频）给 vision-capable 模型。
@@ -160,4 +160,4 @@ pi -e /path/to/pi-inline-image-read
 
 ## 许可证
 
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
